@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Plus, Trash2, RotateCcw, Settings, Trophy, Hash, X, CheckCircle2, Camera, Loader2, Sparkles, ChevronRight, MousePointer2, Pencil, Grid2X2 } from 'lucide-react';
+import { Plus, Trash2, RotateCcw, Settings, Trophy, Hash, X, CheckCircle2, Camera, Loader2, Sparkles, ChevronRight, MousePointer2, Pencil, Grid2X2, RefreshCw } from 'lucide-react';
 
 const getApiKey = () => {
   try {
@@ -39,10 +39,8 @@ export default function App() {
   });
   
   const [calledNumbers, setCalledNumbers] = useState(new Set());
-  // Por defecto iniciamos con Cartón Lleno y Horizontal, pero puedes cambiarlo
   const [activePatterns, setActivePatterns] = useState(['full', 'horizontal']);
   
-  // Estados para modal y edición
   const [isAddingCard, setIsAddingCard] = useState(false);
   const [editingCardId, setEditingCardId] = useState(null); 
   
@@ -55,6 +53,11 @@ export default function App() {
   const [showBingoOverlay, setShowBingoOverlay] = useState(null);
   const [isScanning, setIsScanning] = useState(false);
   
+  // Cámara en vivo
+  const [cameraActive, setCameraActive] = useState(false);
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  
   const prevWinnersRef = useRef({}); 
   const fileInputRef = useRef(null);
 
@@ -65,38 +68,27 @@ export default function App() {
   const checkWinner = (card, called) => {
     const wins = [];
     const grid = [];
-    // Convertir array lineal a matriz 5x5
     for (let i = 0; i < 5; i++) grid.push(card.numbers.slice(i * 5, i * 5 + 5));
     const isMarked = (num) => called.has(parseInt(num)) || num === 'FREE';
 
-    // 1. Horizontal
     if (activePatterns.includes('horizontal')) {
       for (let r = 0; r < 5; r++) if (grid[r].every(isMarked)) wins.push('Línea Horizontal');
     }
-    // 2. Vertical
     if (activePatterns.includes('vertical')) {
       for (let c = 0; c < 5; c++) if ([0, 1, 2, 3, 4].every(r => isMarked(grid[r][c]))) wins.push('Línea Vertical');
     }
-    // 3. Diagonal
     if (activePatterns.includes('diagonal')) {
       if ([0, 1, 2, 3, 4].every(i => isMarked(grid[i][i]))) wins.push('Diagonal Descendente');
       if ([0, 1, 2, 3, 4].every(i => isMarked(grid[i][4 - i]))) wins.push('Diagonal Ascendente');
     }
-    // 4. 4 Esquinas
     if (activePatterns.includes('corners')) {
       if (isMarked(grid[0][0]) && isMarked(grid[0][4]) && isMarked(grid[4][0]) && isMarked(grid[4][4])) wins.push('4 Esquinas');
     }
-    // 5. Cuadradillo (4 juntos en cualquier parte 2x2)
     if (activePatterns.includes('square_2x2')) {
       let foundSquare = false;
-      for (let r = 0; r < 4; r++) { // Filas 0 a 3
-        for (let c = 0; c < 4; c++) { // Columnas 0 a 3
-          if (
-            isMarked(grid[r][c]) && 
-            isMarked(grid[r][c+1]) && 
-            isMarked(grid[r+1][c]) && 
-            isMarked(grid[r+1][c+1])
-          ) {
+      for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 4; c++) {
+          if (isMarked(grid[r][c]) && isMarked(grid[r][c+1]) && isMarked(grid[r+1][c]) && isMarked(grid[r+1][c+1])) {
             foundSquare = true;
             break;
           }
@@ -105,7 +97,6 @@ export default function App() {
       }
       if (foundSquare) wins.push('Cuadradillo');
     }
-    // 6. Cartón Lleno
     if (activePatterns.includes('full')) {
       if (card.numbers.every(isMarked)) wins.push('CARTÓN LLENO');
     }
@@ -126,10 +117,7 @@ export default function App() {
       const newReason = winner.reasons.find(r => !prevReasons.includes(r));
       
       if (newReason) {
-        alertFound = {
-          name: winner.name,
-          reason: newReason
-        };
+        alertFound = { name: winner.name, reason: newReason };
       }
     });
 
@@ -141,10 +129,34 @@ export default function App() {
     currentWinnersData.forEach(w => { newWinnersMap[w.id] = w.reasons; });
     prevWinnersRef.current = newWinnersMap;
     setWinners(currentWinnersData);
-
   }, [calledNumbers, cards, activePatterns]);
 
+  const stopCamera = () => {
+    if (videoRef.current && videoRef.current.srcObject) {
+      const tracks = videoRef.current.srcObject.getTracks();
+      tracks.forEach(track => track.stop());
+      videoRef.current.srcObject = null;
+    }
+    setCameraActive(false);
+  };
+
+  const startCamera = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ 
+        video: { facingMode: 'environment' } 
+      });
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        setCameraActive(true);
+      }
+    } catch (err) {
+      console.error("Error accediendo a la cámara:", err);
+      setCameraActive(false);
+    }
+  };
+
   const resetAddModal = () => {
+    stopCamera();
     setNewCardNumbers(Array(25).fill(''));
     setAddStep('choice');
     setIsAddingCard(false);
@@ -183,6 +195,56 @@ export default function App() {
     setCards(cards.map(c => c.id === id ? { ...c, name: newName } : c));
   };
 
+  const processImage = async (base64Data) => {
+    setIsScanning(true);
+    const prompt = "Analyze this bingo card (1-75). Return JSON { 'numbers': [25 elements] }. Row 1: B,I,N,G,O. Center is null.";
+    try {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/png", data: base64Data } }] }],
+          generationConfig: { responseMimeType: "application/json" }
+        })
+      });
+      const data = await response.json();
+      const result = JSON.parse(data.candidates[0].content.parts[0].text);
+      if (result.numbers) {
+        setNewCardNumbers(result.numbers.map((n, i) => i === 12 ? '' : (n || '').toString()));
+        setAddStep('manual');
+        stopCamera();
+      }
+    } catch (err) { 
+      console.error(err); 
+    } finally { 
+      setIsScanning(false); 
+    }
+  };
+
+  const handleCapture = () => {
+    if (videoRef.current && canvasRef.current) {
+      const canvas = canvasRef.current;
+      const video = videoRef.current;
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const base64Data = canvas.toDataURL('image/png').split(',')[1];
+      processImage(base64Data);
+    }
+  };
+
+  const handleFileUpload = (event) => {
+    const file = event.target.files[0];
+    if (!file || !apiKey) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const base64Data = e.target.result.split(',')[1];
+      processImage(base64Data);
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleQuickSelect = (num) => {
     const nextNumbers = [...newCardNumbers];
     if (nextNumbers.includes(num.toString())) return;
@@ -197,45 +259,14 @@ export default function App() {
         break;
       }
     }
-
     setNewCardNumbers(nextNumbers);
-
     const isColFull = [0, 1, 2, 3, 4].every(row => {
       const idx = quickSelectCol + (row * 5);
       return idx === 12 || nextNumbers[idx] !== '';
     });
-
     if (isColFull && quickSelectCol < 4) {
       setQuickSelectCol(quickSelectCol + 1);
     }
-  };
-
-  const handleScanImage = async (event) => {
-    const file = event.target.files[0];
-    if (!file || !apiKey) return;
-    setIsScanning(true);
-    const reader = new FileReader();
-    reader.onload = async (e) => {
-      const base64Data = e.target.result.split(',')[1];
-      const prompt = "Analyze this bingo card (1-75). Return JSON { 'numbers': [25 elements] }. Row 1: B,I,N,G,O. Center is null.";
-      try {
-        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/png", data: base64Data } }] }],
-            generationConfig: { responseMimeType: "application/json" }
-          })
-        });
-        const data = await response.json();
-        const result = JSON.parse(data.candidates[0].content.parts[0].text);
-        if (result.numbers) {
-          setNewCardNumbers(result.numbers.map((n, i) => i === 12 ? '' : (n || '').toString()));
-          setAddStep('manual');
-        }
-      } catch (err) { console.error(err); } finally { setIsScanning(false); }
-    };
-    reader.readAsDataURL(file);
   };
 
   return (
@@ -269,7 +300,6 @@ export default function App() {
             <Plus size={16}/> <span className="hidden sm:inline">Nueva Tabla</span>
           </button>
           
-          {/* Botón de Configuración Destacado */}
           <button 
             onClick={() => setShowSettings(true)} 
             className="bg-slate-800 text-white px-3 py-2 rounded-xl font-bold flex items-center gap-2 active:scale-95 transition text-xs sm:text-sm shadow-md"
@@ -282,7 +312,6 @@ export default function App() {
       </header>
 
       <main className="max-w-6xl mx-auto p-4 grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Panel de Números Cantados */}
         <div className="lg:col-span-4 space-y-4">
           <div className="bg-white p-5 rounded-[2rem] border border-slate-200 shadow-sm">
             <div className="flex justify-between items-center mb-4">
@@ -319,7 +348,6 @@ export default function App() {
           </div>
         </div>
 
-        {/* Listado de Cartones */}
         <div className="lg:col-span-8 grid grid-cols-1 md:grid-cols-2 gap-4">
           {cards.length === 0 ? (
             <div className="col-span-full py-12 text-center bg-white rounded-[2rem] border-2 border-dashed border-slate-200 flex flex-col items-center justify-center">
@@ -334,8 +362,6 @@ export default function App() {
               const isWinner = winners.some(w => w.id === card.id);
               return (
                 <div key={card.id} className={`p-5 rounded-[2rem] border-2 transition-all bg-white relative group ${isWinner ? 'border-green-500 bg-green-50/30 ring-4 ring-green-100' : 'border-slate-100 shadow-sm'}`}>
-                  
-                  {/* Cabecera de la Tarjeta con Edición de Nombre */}
                   <div className="flex justify-between items-start mb-4 gap-2">
                     <div className="flex-1">
                       <input 
@@ -347,28 +373,14 @@ export default function App() {
                       />
                     </div>
                     <div className="flex gap-1">
+                      <button onClick={() => openEditModal(card)} className="p-1.5 text-slate-300 hover:text-indigo-500 hover:bg-indigo-50 rounded-lg transition"><Pencil size={16}/></button>
                       <button 
-                        onClick={() => openEditModal(card)} 
-                        className="p-1.5 text-slate-300 hover:text-indigo-500 hover:bg-indigo-50 rounded-lg transition"
-                        title="Cambiar/Editar Tabla"
-                      >
-                        <Pencil size={16}/>
-                      </button>
-                      <button 
-                        onClick={() => {
-                          if(confirm("¿Seguro que quieres eliminar esta tabla?")) {
-                            setCards(cards.filter(c => c.id !== card.id));
-                          }
-                        }} 
+                        onClick={() => { if(confirm("¿Seguro?")) setCards(cards.filter(c => c.id !== card.id)); }} 
                         className="p-1.5 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-lg transition"
-                        title="Eliminar Tabla"
-                      >
-                        <Trash2 size={16}/>
-                      </button>
+                      ><Trash2 size={16}/></button>
                     </div>
                   </div>
 
-                  {/* Cuadrícula */}
                   <div className="grid grid-cols-5 gap-1.5">
                     {['B', 'I', 'N', 'G', 'O'].map(l => <div key={l} className="text-center font-black text-indigo-200 text-[10px] mb-1">{l}</div>)}
                     {card.numbers.map((n, i) => {
@@ -381,7 +393,6 @@ export default function App() {
                     })}
                   </div>
 
-                  {/* Etiqueta de Ganador */}
                   {isWinner && (
                     <div className="mt-4 bg-green-500 text-white text-[10px] font-black py-2 rounded-xl text-center uppercase tracking-widest flex items-center justify-center gap-2 animate-pulse">
                       <CheckCircle2 size={14}/> ¡BINGO!
@@ -394,7 +405,7 @@ export default function App() {
         </div>
       </main>
 
-      {/* Modal Inteligente de Nueva/Editar Tabla */}
+      {/* Modal Inteligente */}
       {isAddingCard && (
         <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-md z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-[2rem] w-full max-w-md shadow-2xl overflow-hidden animate-in zoom-in duration-200 flex flex-col max-h-[90vh]">
@@ -407,120 +418,116 @@ export default function App() {
                 {addStep === 'quick-select' && (
                   <p className="text-xs text-indigo-600 font-bold uppercase tracking-wider">Columna {['B','I','N','G','O'][quickSelectCol]}</p>
                 )}
+                {addStep === 'scan' && (
+                  <p className="text-xs text-indigo-600 font-bold uppercase tracking-wider">Captura el cartón</p>
+                )}
               </div>
-              <button onClick={addStep === 'choice' ? resetAddModal : () => setAddStep('choice')} className="p-2 bg-slate-100 rounded-full hover:bg-slate-200 transition">
+              <button onClick={resetAddModal} className="p-2 bg-slate-100 rounded-full hover:bg-slate-200 transition">
                 <X size={20}/>
               </button>
             </div>
 
             <div className="p-6 overflow-y-auto">
-              {/* Paso 1: Elección del método */}
               {addStep === 'choice' && (
                 <div className="space-y-4">
-                  <p className="text-sm text-slate-500 mb-4">
-                    {editingCardId 
-                      ? '¿Cómo quieres modificar los números de esta tabla?' 
-                      : 'Selecciona cómo quieres ingresar los números.'}
-                  </p>
-                  
-                  <button 
-                    onClick={() => { setAddStep('quick-select'); setQuickSelectCol(0); }}
-                    className="w-full flex items-center gap-4 p-5 rounded-3xl bg-indigo-600 text-white hover:bg-indigo-700 transition active:scale-95 group"
-                  >
+                  <button onClick={() => setAddStep('quick-select')} className="w-full flex items-center gap-4 p-5 rounded-3xl bg-indigo-600 text-white hover:bg-indigo-700 transition active:scale-95 group text-left">
                     <div className="bg-white/20 p-3 rounded-2xl"><MousePointer2 size={24}/></div>
-                    <div className="text-left">
-                      <p className="font-bold text-lg">Selección Rápida</p>
-                      <p className="text-xs text-indigo-100">Toca los números por columna.</p>
-                    </div>
-                    <ChevronRight className="ml-auto opacity-50 group-hover:translate-x-1 transition" />
+                    <div><p className="font-bold text-lg">Selección Rápida</p><p className="text-xs text-indigo-100">Toca por columnas.</p></div>
+                    <ChevronRight className="ml-auto" />
                   </button>
 
-                  <button 
-                    onClick={() => fileInputRef.current?.click()}
-                    className="w-full flex items-center gap-4 p-5 rounded-3xl border-2 border-slate-100 hover:border-indigo-200 transition active:scale-95 group"
-                  >
+                  <button onClick={() => { setAddStep('scan'); startCamera(); }} className="w-full flex items-center gap-4 p-5 rounded-3xl border-2 border-slate-100 hover:border-indigo-200 transition active:scale-95 group text-left">
                     <div className="bg-indigo-50 p-3 rounded-2xl text-indigo-600"><Camera size={24}/></div>
-                    <div className="text-left">
-                      <p className="font-bold text-lg text-slate-800">Escanear Foto</p>
-                      <p className="text-xs text-slate-400">Usar IA (Gemini).</p>
-                    </div>
-                    {isScanning ? <Loader2 className="ml-auto animate-spin text-indigo-600" /> : <ChevronRight className="ml-auto opacity-50" />}
+                    <div><p className="font-bold text-lg text-slate-800">Cámara / Escanear</p><p className="text-xs text-slate-400">Captura o sube foto.</p></div>
+                    <ChevronRight className="ml-auto opacity-50" />
                   </button>
-                  <input type="file" ref={fileInputRef} onChange={handleScanImage} className="hidden" accept="image/*" />
 
-                  <button 
-                    onClick={() => setAddStep('manual')}
-                    className="w-full text-center py-4 text-slate-400 font-bold text-sm hover:text-indigo-600 transition"
-                  >
-                    Ingresar manualmente
-                  </button>
+                  <button onClick={() => setAddStep('manual')} className="w-full text-center py-4 text-slate-400 font-bold text-sm hover:text-indigo-600 transition">Ingresar manualmente</button>
                 </div>
               )}
 
-              {/* Paso 2: Selección Rápida */}
+              {addStep === 'scan' && (
+                <div className="space-y-4">
+                  <div className="relative aspect-[3/4] bg-black rounded-3xl overflow-hidden shadow-inner flex items-center justify-center">
+                    {cameraActive ? (
+                      <>
+                        <video ref={videoRef} autoPlay playsInline className="w-full h-full object-cover" />
+                        <div className="absolute inset-4 border-2 border-white/30 border-dashed rounded-2xl pointer-events-none" />
+                      </>
+                    ) : (
+                      <div className="text-center p-8">
+                        <Camera size={48} className="text-slate-700 mx-auto mb-4" />
+                        <p className="text-slate-500 text-sm">Activa la cámara o sube un archivo</p>
+                      </div>
+                    )}
+                    {isScanning && (
+                      <div className="absolute inset-0 bg-indigo-600/80 backdrop-blur-sm flex flex-col items-center justify-center text-white p-6 text-center">
+                        <Loader2 className="w-12 h-12 animate-spin mb-4" />
+                        <p className="font-black text-xl mb-2">PROCESANDO CARTÓN</p>
+                        <p className="text-sm opacity-80">Gemini está identificando los números...</p>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex gap-2">
+                    {cameraActive ? (
+                      <button onClick={handleCapture} className="flex-1 bg-indigo-600 text-white py-4 rounded-2xl font-black shadow-lg shadow-indigo-200 flex items-center justify-center gap-2 active:scale-95 transition">
+                        <Camera size={20}/> CAPTURAR AHORA
+                      </button>
+                    ) : (
+                      <button onClick={startCamera} className="flex-1 bg-slate-900 text-white py-4 rounded-2xl font-black flex items-center justify-center gap-2 active:scale-95 transition">
+                        <RefreshCw size={20}/> REINTENTAR CÁMARA
+                      </button>
+                    )}
+                    
+                    <button onClick={() => fileInputRef.current?.click()} className="p-4 bg-slate-100 text-slate-600 rounded-2xl active:scale-95 transition">
+                      <Plus size={24}/>
+                    </button>
+                    <input type="file" ref={fileInputRef} onChange={handleFileUpload} className="hidden" accept="image/*" />
+                  </div>
+
+                  <button onClick={() => { stopCamera(); setAddStep('choice'); }} className="w-full py-2 text-slate-400 font-bold text-xs uppercase tracking-widest">Atrás</button>
+                  <canvas ref={canvasRef} className="hidden" />
+                </div>
+              )}
+
               {addStep === 'quick-select' && (
                 <div>
-                  <div className="grid grid-cols-5 gap-1 mb-6 bg-slate-50 p-2 rounded-2xl border border-slate-100">
+                  <div className="grid grid-cols-5 gap-1 mb-6 bg-slate-50 p-2 rounded-2xl">
                     {newCardNumbers.map((n, i) => (
-                      <div key={i} className={`aspect-square flex items-center justify-center text-[10px] font-bold rounded-lg ${
-                        i % 5 === quickSelectCol ? 'bg-indigo-100 text-indigo-700 border-2 border-indigo-200' : 'bg-white text-slate-300'
-                      }`}>
+                      <div key={i} className={`aspect-square flex items-center justify-center text-[10px] font-bold rounded-lg ${i % 5 === quickSelectCol ? 'bg-indigo-100 text-indigo-700 border-2 border-indigo-200' : 'bg-white text-slate-300'}`}>
                         {i === 12 ? '★' : (n || '-')}
                       </div>
                     ))}
                   </div>
-
-                  <div className="grid grid-cols-3 gap-2 pb-2">
+                  <div className="grid grid-cols-3 gap-2">
                     {Array.from({ length: 15 }, (_, i) => BINGO_COLUMNS[['B','I','N','G','O'][quickSelectCol]].min + i).map(num => {
                       const isSelected = newCardNumbers.includes(num.toString());
                       return (
-                        <button
-                          key={num}
-                          onClick={() => handleQuickSelect(num)}
-                          disabled={isSelected}
-                          className={`py-3 border-2 rounded-xl font-bold transition active:scale-90 ${
-                            isSelected 
-                              ? 'bg-slate-100 text-slate-300 border-slate-100 cursor-not-allowed' 
-                              : 'bg-white border-slate-200 text-slate-700 hover:border-indigo-500 hover:text-indigo-600 shadow-sm'
-                          }`}
-                        >
-                          {num}
-                        </button>
+                        <button key={num} onClick={() => handleQuickSelect(num)} disabled={isSelected} className={`py-3 border-2 rounded-xl font-bold transition ${isSelected ? 'bg-slate-100 text-slate-300 border-slate-100' : 'bg-white border-slate-200 hover:border-indigo-500 hover:text-indigo-600'}`}>{num}</button>
                       );
                     })}
                   </div>
-
-                  <div className="mt-4 flex gap-2 pt-2 border-t border-slate-100">
-                    <button onClick={() => setQuickSelectCol(Math.max(0, quickSelectCol - 1))} className="flex-1 py-3 text-slate-400 font-bold border rounded-2xl hover:bg-slate-50">Atrás</button>
-                    <button 
-                      onClick={saveCard} 
-                      className="flex-[2] bg-indigo-600 text-white font-black rounded-2xl shadow-lg shadow-indigo-100 active:scale-95 transition"
-                    >
-                      {editingCardId ? 'Guardar Cambios' : 'Crear Tabla'}
-                    </button>
+                  <div className="mt-4 flex gap-2">
+                    <button onClick={() => setQuickSelectCol(Math.max(0, quickSelectCol - 1))} className="flex-1 py-3 text-slate-400 font-bold border rounded-2xl">Atrás</button>
+                    <button onClick={saveCard} className="flex-[2] bg-indigo-600 text-white font-black rounded-2xl shadow-lg">Listo</button>
                   </div>
                 </div>
               )}
 
-              {/* Paso 3: Manual */}
               {addStep === 'manual' && (
                 <div>
                   <div className="grid grid-cols-5 gap-2 mb-8">
                     {newCardNumbers.map((n, i) => (
-                      i === 12 ? (
-                        <div key={i} className="aspect-square bg-amber-50 rounded-xl flex items-center justify-center text-[8px] font-black text-amber-500 shadow-inner">FREE</div>
-                      ) : (
-                        <input key={i} type="number" value={n} onChange={e => {
-                          const copy = [...newCardNumbers];
-                          copy[i] = e.target.value.slice(0, 2);
-                          setNewCardNumbers(copy);
-                        }} className="w-full aspect-square text-center border-2 border-slate-100 rounded-xl font-bold text-slate-800 focus:border-indigo-500 outline-none transition" />
-                      )
+                      i === 12 ? <div key={i} className="aspect-square bg-amber-50 rounded-xl flex items-center justify-center text-[8px] font-black text-amber-500">FREE</div> :
+                      <input key={i} type="number" value={n} onChange={e => {
+                        const copy = [...newCardNumbers];
+                        copy[i] = e.target.value.slice(0, 2);
+                        setNewCardNumbers(copy);
+                      }} className="w-full aspect-square text-center border-2 border-slate-100 rounded-xl font-bold focus:border-indigo-500 outline-none" />
                     ))}
                   </div>
-                  <button onClick={saveCard} className="w-full bg-indigo-600 text-white py-4 rounded-2xl font-black shadow-lg shadow-indigo-100 hover:bg-indigo-700 transition active:scale-95">
-                    {editingCardId ? 'GUARDAR CAMBIOS' : 'CREAR TABLA'}
-                  </button>
+                  <button onClick={saveCard} className="w-full bg-indigo-600 text-white py-4 rounded-2xl font-black">GUARDAR</button>
                 </div>
               )}
             </div>
@@ -528,28 +535,19 @@ export default function App() {
         </div>
       )}
 
-      {/* Ajustes de Patrones (MODAL DE REGLAS) */}
       {showSettings && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-[2.5rem] w-full max-w-sm p-8 shadow-2xl max-h-[80vh] overflow-y-auto">
+          <div className="bg-white rounded-[2.5rem] w-full max-w-sm p-8 shadow-2xl overflow-y-auto max-h-[80vh]">
             <h3 className="font-black text-xl mb-6 text-slate-800">¿Cómo ganamos ahora?</h3>
-            <p className="text-sm text-slate-500 mb-4">Selecciona los patrones válidos para esta ronda:</p>
             <div className="space-y-3">
               {PATTERNS.map(p => (
-                <button 
-                  key={p.id} 
-                  onClick={() => setActivePatterns(prev => prev.includes(p.id) ? prev.filter(i => i !== p.id) : [...prev, p.id])}
-                  className={`w-full text-left p-4 rounded-2xl border-2 flex justify-between items-center transition ${activePatterns.includes(p.id) ? 'border-indigo-600 bg-indigo-50 shadow-sm' : 'border-slate-100 hover:bg-slate-50'}`}
-                >
-                  <div>
-                    <div className={`font-bold text-sm ${activePatterns.includes(p.id) ? 'text-indigo-700' : 'text-slate-700'}`}>{p.name}</div>
-                    <div className="text-[10px] text-slate-400 mt-0.5">{p.description}</div>
-                  </div>
+                <button key={p.id} onClick={() => setActivePatterns(prev => prev.includes(p.id) ? prev.filter(i => i !== p.id) : [...prev, p.id])} className={`w-full text-left p-4 rounded-2xl border-2 flex justify-between items-center transition ${activePatterns.includes(p.id) ? 'border-indigo-600 bg-indigo-50' : 'border-slate-100'}`}>
+                  <div><div className="font-bold text-sm">{p.name}</div><div className="text-[10px] text-slate-400 mt-0.5">{p.description}</div></div>
                   {activePatterns.includes(p.id) && <CheckCircle2 className="text-indigo-600" size={20}/>}
                 </button>
               ))}
             </div>
-            <button onClick={() => setShowSettings(false)} className="w-full mt-8 bg-slate-900 text-white py-4 rounded-2xl font-black uppercase tracking-widest text-sm hover:bg-black transition">¡A Jugar!</button>
+            <button onClick={() => setShowSettings(false)} className="w-full mt-8 bg-slate-900 text-white py-4 rounded-2xl font-black">¡A Jugar!</button>
           </div>
         </div>
       )}
