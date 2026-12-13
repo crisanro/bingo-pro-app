@@ -1,0 +1,6 @@
+# Finales de línea LF en el repo, sin importar el sistema desde el que se edite
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.ico binary
