@@ -1,0 +1,12 @@
+# Reglas de caché para Cloudflare Pages (Vite copia este archivo a dist/).
+
+# Assets con hash en el nombre: nunca cambian, se pueden cachear para siempre.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+# Service worker y manifest: siempre revalidar, para que las actualizaciones lleguen.
+/sw.js
+  Cache-Control: no-cache
+
+/manifest.webmanifest
+  Cache-Control: no-cache
