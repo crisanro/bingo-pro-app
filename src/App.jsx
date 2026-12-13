@@ -1,17 +1,9 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Plus, Trash2, RotateCcw, Settings, Trophy, Hash, X, CheckCircle2, Camera, Loader2, Sparkles, ChevronRight, MousePointer2, Pencil, Grid2X2, RefreshCw, AlertCircle, Eye } from 'lucide-react';
+import { Plus, Trash2, RotateCcw, Settings, Trophy, Hash, X, CheckCircle2, Sparkles, ChevronRight, MousePointer2, Pencil, Grid2X2, RefreshCw, AlertCircle, Eye } from 'lucide-react';
 
-const getApiKey = () => {
-  try {
-    return (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_GEMINI_API_KEY) 
-      || (typeof process !== 'undefined' && process.env && process.env.VITE_GEMINI_API_KEY) 
-      || "";
-  } catch (e) {
-    return "";
-  }
-};
-
-const apiKey = getApiKey();
+// El centro (índice 12) de toda tabla es siempre la casilla libre
+const FREE_INDEX = 12;
+const withFreeCenter = (numbers) => numbers.map((n, i) => (i === FREE_INDEX ? 'FREE' : n));
 
 const PATTERNS = [
   { id: 'full', name: 'Cartón Lleno', description: 'Todos los números marcados' },
@@ -35,7 +27,8 @@ export default function App() {
   const [cards, setCards] = useState(() => {
     try {
       const saved = localStorage.getItem('bingo_cards');
-      return saved ? JSON.parse(saved) : [];
+      // Repara tablas guardadas que hayan perdido el FREE central
+      return saved ? JSON.parse(saved).map(c => ({ ...c, numbers: withFreeCenter(c.numbers) })) : [];
     } catch (e) { return []; }
   });
   
@@ -54,15 +47,8 @@ export default function App() {
   const [newCardNumbers, setNewCardNumbers] = useState(Array(25).fill(''));
   const [showSettings, setShowSettings] = useState(false);
   const [showBingoOverlay, setShowBingoOverlay] = useState(null); // Ahora guardará el objeto completo del ganador
-  const [isScanning, setIsScanning] = useState(false);
-  const [cameraError, setCameraError] = useState(null);
-  const [cameraActive, setCameraActive] = useState(false);
-  
-  const videoRef = useRef(null);
-  const canvasRef = useRef(null);
-  const streamRef = useRef(null);
-  const prevWinnersRef = useRef({}); 
-  const fileInputRef = useRef(null);
+
+  const prevWinnersRef = useRef({});
 
   useEffect(() => { localStorage.setItem('bingo_cards', JSON.stringify(cards)); }, [cards]);
   useEffect(() => { localStorage.setItem('bingo_called_numbers', JSON.stringify(Array.from(calledNumbers))); }, [calledNumbers]);
@@ -189,31 +175,8 @@ export default function App() {
     });
   }, [cards, calledNumbers, activePatterns]);
 
-  // --- FUNCIONES CÁMARA Y MODALES ---
-  const stopCamera = () => {
-    if (streamRef.current) streamRef.current.getTracks().forEach(track => track.stop());
-    setCameraActive(false);
-  };
-
-  const startCamera = async () => {
-    setCameraError(null);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        videoRef.current.onloadedmetadata = () => {
-          videoRef.current.play();
-          setCameraActive(true);
-        };
-      }
-    } catch (err) {
-      setCameraError("Error de cámara.");
-    }
-  };
-
+  // --- FUNCIONES DE MODALES ---
   const resetAddModal = () => {
-    stopCamera();
     setNewCardNumbers(Array(25).fill(''));
     setAddStep('choice');
     setIsAddingCard(false);
@@ -222,46 +185,14 @@ export default function App() {
   };
 
   const saveCard = () => {
+    // Tanto al crear como al editar, el centro queda siempre como FREE
+    const numbers = withFreeCenter(newCardNumbers);
     if (editingCardId) {
-      setCards(cards.map(c => c.id === editingCardId ? { ...c, numbers: [...newCardNumbers] } : c));
+      setCards(cards.map(c => c.id === editingCardId ? { ...c, numbers } : c));
     } else {
-      const cardData = { id: Date.now(), name: '', numbers: [...newCardNumbers] };
-      cardData.numbers[12] = 'FREE';
-      setCards([...cards, cardData]);
+      setCards([...cards, { id: Date.now(), name: '', numbers }]);
     }
     resetAddModal();
-  };
-
-  const processImage = async (base64Data) => {
-    setIsScanning(true);
-    const prompt = "Analiza este cartón de bingo (1-75). Devuelve un JSON estrictamente así: { 'numbers': [25 elementos] }. La fila 1 son B,I,N,G,O. El centro es 'FREE' o null.";
-    try {
-      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/png", data: base64Data } }] }],
-          generationConfig: { responseMimeType: "application/json" }
-        })
-      });
-      const data = await response.json();
-      const result = JSON.parse(data.candidates[0].content.parts[0].text);
-      if (result.numbers) {
-        setNewCardNumbers(result.numbers.map((n, i) => i === 12 ? '' : (n || '').toString()));
-        setAddStep('manual');
-        stopCamera();
-      }
-    } catch (err) { console.error(err); } finally { setIsScanning(false); }
-  };
-
-  const handleCapture = () => {
-    if (videoRef.current && canvasRef.current) {
-      const canvas = canvasRef.current;
-      canvas.width = videoRef.current.videoWidth;
-      canvas.height = videoRef.current.videoHeight;
-      canvas.getContext('2d').drawImage(videoRef.current, 0, 0);
-      processImage(canvas.toDataURL('image/png').split(',')[1]);
-    }
   };
 
   const handleQuickSelect = (num) => {
@@ -444,7 +375,7 @@ export default function App() {
             <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-white sticky top-0 z-10">
               <div>
                 <h3 className="text-xl font-black text-slate-800">{editingCardId ? 'Editar Tabla' : 'Agregar Tabla'}</h3>
-                <p className="text-[10px] text-indigo-600 font-bold uppercase tracking-wider">{addStep === 'scan' ? 'Escaneo con Cámara' : 'Selecciona método'}</p>
+                <p className="text-[10px] text-indigo-600 font-bold uppercase tracking-wider">Selecciona método</p>
               </div>
               <button onClick={resetAddModal} className="p-2 bg-slate-100 rounded-full"><X size={20}/></button>
             </div>
@@ -456,38 +387,7 @@ export default function App() {
                     <div className="bg-white/20 p-3 rounded-2xl"><MousePointer2 size={24}/></div>
                     <div><p className="font-bold text-lg leading-tight">Selección Rápida</p><p className="text-xs opacity-70">Pulsa los números por columnas.</p></div>
                   </button>
-                  <button onClick={() => { setAddStep('scan'); startCamera(); }} className="w-full flex items-center gap-4 p-6 rounded-3xl border-2 border-slate-100 hover:border-indigo-200 active:scale-95 transition text-left">
-                    <div className="bg-indigo-50 p-3 rounded-2xl text-indigo-600"><Camera size={24}/></div>
-                    <div><p className="font-bold text-lg text-slate-800 leading-tight">Usar Cámara</p><p className="text-xs text-slate-400">Escaneo inteligente con IA.</p></div>
-                  </button>
                   <button onClick={() => setAddStep('manual')} className="w-full py-4 text-slate-400 font-bold text-xs uppercase tracking-[0.2em] hover:text-indigo-600 transition">Ingreso Manual</button>
-                </div>
-              )}
-
-              {addStep === 'scan' && (
-                <div className="space-y-4">
-                  <div className="relative aspect-[4/5] bg-slate-950 rounded-3xl overflow-hidden shadow-2xl flex flex-col items-center justify-center">
-                    <video ref={videoRef} autoPlay playsInline muted className={`w-full h-full object-cover transition-opacity duration-500 ${cameraActive ? 'opacity-100' : 'opacity-0'}`} />
-                    {isScanning && (
-                      <div className="absolute inset-0 bg-indigo-600/90 backdrop-blur-md flex flex-col items-center justify-center text-white p-8 text-center animate-in fade-in">
-                        <Loader2 className="w-12 h-12 animate-spin mb-4" />
-                        <p className="font-black text-xl mb-2 uppercase">Leyendo Cartón</p>
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex gap-2">
-                    <button onClick={handleCapture} disabled={!cameraActive || isScanning} className="flex-1 bg-indigo-600 disabled:bg-slate-300 text-white py-4 rounded-2xl font-black shadow-lg flex items-center justify-center gap-2 active:scale-95 transition"><Camera size={20}/> CAPTURAR</button>
-                    <button onClick={() => fileInputRef.current?.click()} className="p-4 bg-slate-100 text-slate-600 rounded-2xl active:scale-95"><Plus size={24}/></button>
-                    <input type="file" ref={fileInputRef} onChange={(e) => {
-                      const file = e.target.files[0];
-                      if(!file) return;
-                      const reader = new FileReader();
-                      reader.onload = (evt) => processImage(evt.target.result.split(',')[1]);
-                      reader.readAsDataURL(file);
-                    }} className="hidden" accept="image/*" />
-                  </div>
-                  <button onClick={() => { stopCamera(); setAddStep('choice'); }} className="w-full py-2 text-slate-400 font-bold text-[10px] uppercase tracking-widest">Cancelar</button>
-                  <canvas ref={canvasRef} className="hidden" />
                 </div>
               )}
 
