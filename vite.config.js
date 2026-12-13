@@ -1,10 +1,13 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
+import tesseractAssets from './vite/tesseract-assets.js'
 
 export default defineConfig({
   plugins: [
     react(),
+    // Archivos del escáner (worker, core WASM e idioma) servidos desde /tesseract/<versión>/
+    tesseractAssets(),
     VitePWA({
       // El usuario decide cuándo actualizar (ver src/components/UpdatePrompt.jsx)
       registerType: 'prompt',
@@ -31,7 +34,11 @@ export default defineConfig({
       workbox: {
         // Precache del app shell completo: HTML, JS, CSS e íconos (el manifest lo añade el plugin)
         globPatterns: ['**/*.{js,css,html,svg,png}'],
+        // Los archivos del escáner (~7 MB) no van en el precache: se descargan solo si el
+        // usuario abre el escáner, y la app los guarda en su propia caché (src/ocr/ocrAssets.js)
+        globIgnores: ['tesseract/**'],
         navigateFallback: '/index.html',
+        navigateFallbackDenylist: [/^\/tesseract\//],
         cleanupOutdatedCaches: true,
       },
     }),

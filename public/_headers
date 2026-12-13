@@ -7,6 +7,10 @@
 /workbox-*.js
   Cache-Control: public, max-age=31536000, immutable
 
+# Archivos del escáner: la carpeta lleva la versión en el nombre, así que tampoco cambian.
+/tesseract/*
+  Cache-Control: public, max-age=31536000, immutable
+
 # Service worker y manifest: siempre revalidar, para que las actualizaciones lleguen.
 /sw.js
   Cache-Control: no-cache
