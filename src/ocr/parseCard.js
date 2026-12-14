@@ -155,10 +155,15 @@ const findRows = (tokens, colX, pitchX, imageHeight) => {
   }
   for (const cluster of clusters) {
     cluster.y = median(cluster.tokens.map(t => t.y));
-    cluster.score = cluster.tokens.filter(t => t.valid && nearestIndex(colX, t.x, pitchX) === columnOfValue(t.value)).length;
+    // Cada número que encaja con su columna suma entre 0,5 y 1 según la confianza: así, entre dos
+    // filas con la misma cantidad de números, gana la de lecturas más seguras (la cabecera "BINGO"
+    // leída como "8" suele tener confianza baja)
+    cluster.score = cluster.tokens
+      .filter(t => t.valid && nearestIndex(colX, t.x, pitchX) === columnOfValue(t.value))
+      .reduce((s, t) => s + 0.5 + Math.min(Math.max(t.confidence, 0), 100) / 200, 0);
     cluster.hasN = cluster.tokens.some(t => nearestIndex(colX, t.x, pitchX) === 2);
   }
-  const good = clusters.filter(c => c.score >= 1);
+  const good = clusters.filter(c => c.score > 0);
   if (good.length === 0) return null;
 
   // Separación entre filas: la mediana de las distancias entre filas consecutivas
@@ -274,10 +279,23 @@ export function finalizeCard(readings) {
   return { numbers, doubtful };
 }
 
+// Misma rejilla corrida `rows` filas (positivo = hacia abajo)
+export const shiftGrid = (grid, rows) => ({ ...grid, rowY: grid.rowY.map(y => y + rows * grid.pitchY) });
+
+// Si toda una fila del borde quedó sin ningún número y la del lado opuesto sí tiene, lo más
+// probable es que la rejilla esté corrida una fila (tomó la cabecera o un texto como fila y dejó
+// fuera la última). Devuelve hacia dónde correrla (+1 / -1) o 0 si no hace falta.
+export function suggestRowShift(readings) {
+  const rowCount = (row) => range5.filter(c => row * 5 + c !== FREE_INDEX && readings[row * 5 + c]).length;
+  if (rowCount(0) === 0 && rowCount(4) > 0) return 1;
+  if (rowCount(4) === 0 && rowCount(0) > 0) return -1;
+  return 0;
+}
+
 // Primera pasada completa: palabras de tesseract → rejilla + lecturas por casilla
 export function parseCard(words, width, height) {
   const tokens = extractTokens(words);
   const grid = findGrid(tokens, width, height);
   const readings = assignCells(tokens, grid);
-  return { grid, readings, ...finalizeCard(readings) };
+  return { grid, tokens, readings, ...finalizeCard(readings) };
 }

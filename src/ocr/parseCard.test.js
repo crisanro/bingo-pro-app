@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { FREE, FREE_INDEX } from '../lib/bingo.js';
 import {
-  MIN_CONFIDENCE, columnOfValue, extractTokens, finalizeCard, mergeReading, parseCard, uniformGrid,
+  MIN_CONFIDENCE, columnOfValue, extractTokens, finalizeCard, mergeReading, parseCard, shiftGrid,
+  suggestRowShift, uniformGrid,
 } from './parseCard.js';
 
 // Tabla de ejemplo (por filas); null = casilla libre
@@ -101,6 +102,17 @@ describe('parseCard', () => {
     expect(result.numbers).toEqual(EXPECTED);
   });
 
+  it('ante un empate de filas, descarta la cabecera leída con poca confianza', () => {
+    // Un número por fila y la "B" de la cabecera leída como "8": quedarse con las 6 filas
+    // empata 5 a 5; debe ganar la tabla real (y no correrla una fila hacia arriba)
+    const keep = [0, 6, 13, 19, 24];
+    const header = word('8', cellCenter(0, 0).x, 30, { confidence: 18 });
+    const words = [header, ...cardWords({ skip: EXPECTED.map((n, i) => i).filter(i => !keep.includes(i)) })];
+    const result = parseCard(words, W, H);
+    keep.forEach(i => expect(result.numbers[i]).toBe(EXPECTED[i]));
+    expect(result.grid.rowY.map(Math.round)).toEqual([130, 230, 330, 430, 530]);
+  });
+
   it('acepta las palabras en cualquier orden', () => {
     const words = cardWords().reverse();
     expect(parseCard(words, W, H).numbers).toEqual(EXPECTED);
@@ -155,6 +167,32 @@ describe('parseCard', () => {
     expect(result.numbers.filter(n => n === '')).toHaveLength(24);
     expect(result.numbers[FREE_INDEX]).toBe(FREE);
     expect(result.doubtful.filter(Boolean)).toHaveLength(24);
+  });
+});
+
+describe('rejilla corrida', () => {
+  const reading = { value: 1, confidence: 90, conflict: false, merged: false };
+  const withRows = (rows) => Array.from({ length: 25 }, (_, i) => (rows.includes(Math.floor(i / 5)) && i !== FREE_INDEX ? reading : null));
+
+  it('propone bajar la rejilla si la fila de arriba quedó vacía', () => {
+    expect(suggestRowShift(withRows([1, 2, 3, 4]))).toBe(1);
+  });
+
+  it('propone subirla si la fila de abajo quedó vacía', () => {
+    expect(suggestRowShift(withRows([0, 1, 2, 3]))).toBe(-1);
+  });
+
+  it('no propone nada si las filas del borde tienen números o todo está vacío', () => {
+    expect(suggestRowShift(withRows([0, 1, 2, 3, 4]))).toBe(0);
+    expect(suggestRowShift(withRows([0, 4]))).toBe(0);
+    expect(suggestRowShift(withRows([]))).toBe(0);
+  });
+
+  it('shiftGrid corre las filas un paso y deja las columnas', () => {
+    const grid = uniformGrid(500, 500);
+    const shifted = shiftGrid(grid, 1);
+    expect(shifted.rowY).toEqual(grid.rowY.map(y => y + 100));
+    expect(shifted.colX).toEqual(grid.colX);
   });
 });
 

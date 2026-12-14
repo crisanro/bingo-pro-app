@@ -4,7 +4,7 @@
 import { createWorker, PSM } from 'tesseract.js';
 import { getCachedAssetUrls } from './ocrAssets.js';
 import { FREE_INDEX } from '../lib/bingo.js';
-import { finalizeCard, fitsCell, mergeReading, parseCard } from './parseCard.js';
+import { assignCells, finalizeCard, fitsCell, mergeReading, parseCard, shiftGrid, suggestRowShift } from './parseCard.js';
 
 const DIGIT_HEIGHT = 36; // alto de las cifras (px) con el que mejor lee tesseract
 const PROBE_SIZE = 1200; // tamaño para medir las cifras antes de reescalar
@@ -70,36 +70,88 @@ async function readCard(worker, { image, crop }, onStep, onDebug) {
   const { data } = await worker.recognize(canvas, {}, { blocks: true, text: false });
   const parsed = parseCard(collectWords(data), canvas.width, canvas.height);
 
-  // Segunda pasada: cada casilla se recorta y se lee sola (modo bloque, el que mejor lee una casilla
-  // aislada). Si coincide con la primera lectura, la casilla queda confirmada. Si la lectura no
-  // encaja (fuera del rango de la columna o con otra cantidad de cifras que las que se ven en el
-  // recorte), se reintenta a otras escalas: tesseract a veces pierde una cifra a un tamaño y no a otro.
-  const readings = [...parsed.readings];
-  const retry = readings.map((r, i) => i).filter(i => i !== FREE_INDEX);
   const cells = onDebug ? [] : null;
   await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_BLOCK });
+  let grid = parsed.grid;
+  let readings = await readCells(worker, canvas, grid, parsed.readings, digitHeight, onStep, cells);
+
+  // Red de seguridad: si una fila del borde quedó vacía, probar la rejilla corrida una fila y
+  // quedarse con la que encuentra más números (evita leer todas las filas corridas sin avisar)
+  const shift = suggestRowShift(readings);
+  if (shift) {
+    const shifted = shiftGrid(grid, shift);
+    const edgeY = shifted.rowY[shift > 0 ? 4 : 0];
+    if (edgeY > 0 && edgeY < canvas.height) {
+      const shiftedReadings = await readCells(worker, canvas, shifted, assignCells(parsed.tokens, shifted), digitHeight, onStep, cells);
+      if (countFound(shiftedReadings) > countFound(readings)) {
+        grid = shifted;
+        readings = shiftedReadings;
+      }
+    }
+  }
+  onStep({ stage: 'done', progress: 1 });
+  const result = finalizeCard(readings);
+  onDebug?.({ canvas, words: collectWords(data), parsed, grid, readings, cells, result });
+  return result;
+}
+
+const countFound = (readings) => readings.filter((r, i) => i !== FREE_INDEX && r).length;
+
+// Segunda pasada: cada casilla se recorta y se lee sola (modo bloque, el que mejor lee una casilla
+// aislada). Si coincide con la primera lectura, la casilla queda confirmada. Si la lectura no
+// encaja (fuera del rango de la columna o con otra cantidad de cifras que las que se ven en el
+// recorte), se reintenta a otras escalas: tesseract a veces pierde una cifra a un tamaño y no a otro.
+async function readCells(worker, canvas, grid, firstReadings, digitHeight, onStep, cells) {
+  const readings = [...firstReadings];
+  const retry = readings.map((r, i) => i).filter(i => i !== FREE_INDEX);
   for (let k = 0; k < retry.length; k++) {
     const index = retry[k];
     onStep({ stage: 'checking', progress: k / retry.length, current: k + 1, total: retry.length });
-    const { canvas: cell, expectedDigits } = cropCell(canvas, parsed.grid, index, digitHeight);
+    const { canvas: cell, expectedDigits, digits } = cropCell(canvas, grid, index, digitHeight);
+    const plausible = (attempt) => attempt && fitsCell(attempt, index)
+      && (expectedDigits === null || String(attempt.value).length === expectedDigits);
     let cellReading = null;
     if (cell) {
       for (const scale of CELL_SCALES) {
         const { data: cellData } = await worker.recognize(scaleCanvas(cell, scale), {}, { blocks: true, text: false });
         const attempt = bestCellReading(collectWords(cellData));
-        cells?.push({ index, scale, canvas: cell, text: attempt ? String(attempt.value) : '' });
-        const plausible = attempt && fitsCell(attempt, index)
-          && (expectedDigits === null || String(attempt.value).length === expectedDigits);
-        if (plausible) { cellReading = attempt; break; }
+        cells?.push({ index, scale, expectedDigits, canvas: cell, text: attempt ? String(attempt.value) : '' });
+        if (plausible(attempt)) { cellReading = attempt; break; }
         cellReading = cellReading || attempt;
       }
     }
-    readings[index] = mergeReading(readings[index], cellReading, index);
+    // Se ven dos cifras pero ninguna lectura las trae ("11" leído como "1"): leer cada cifra sola
+    if (digits && !plausible(cellReading)) {
+      const attempt = await readDigitByDigit(worker, digits);
+      cells?.push({ index, scale: 'cifras', expectedDigits, canvas: cell, text: attempt ? String(attempt.value) : '' });
+      if (plausible(attempt)) cellReading = attempt;
+    }
+    let merged = mergeReading(readings[index], cellReading, index);
+    // Si en la casilla se ven más (o menos) cifras que las del número leído ("11" leído como "1"
+    // en las dos pasadas), no se da por confirmada aunque las lecturas coincidan
+    if (merged && expectedDigits && String(merged.value).length !== expectedDigits) {
+      merged = { ...merged, conflict: true, confirmed: false };
+    }
+    readings[index] = merged;
   }
-  onStep({ stage: 'done', progress: 1 });
-  const result = finalizeCard(readings);
-  onDebug?.({ canvas, words: collectWords(data), parsed, readings, retry, cells, result });
-  return result;
+  return readings;
+}
+
+// Lee cada cifra recortada por separado y las une ("1" + "1" = 11)
+async function readDigitByDigit(worker, digitCanvases) {
+  let text = '';
+  let confidence = 100;
+  for (const digit of digitCanvases) {
+    const { data } = await worker.recognize(digit, {}, { blocks: true, text: false });
+    const read = collectWords(data)
+      .map(w => ({ digits: String(w.text || '').replace(/\D/g, ''), confidence: w.confidence ?? 0 }))
+      .filter(w => w.digits);
+    if (read.length !== 1 || read[0].digits.length !== 1) return null;
+    text += read[0].digits;
+    confidence = Math.min(confidence, read[0].confidence);
+  }
+  const value = parseInt(text, 10);
+  return value > 0 ? { value, confidence, conflict: false, merged: false } : null;
 }
 
 const collectWords = (data) => {
@@ -127,6 +179,50 @@ const sourceSize = (image) => ({
   height: image.videoHeight || image.naturalHeight || image.height,
 });
 
+// Dibuja el área reducida en pasos de a la mitad. Safari reduce de una sola vez sin suavizar,
+// y así el ruido de la foto sobrevive como puntos sueltos; por pasos, todos los navegadores
+// promedian los píxeles igual. Los lienzos intermedios no pasan de MAX_STEP_PIXELS (iOS limita
+// el tamaño de los canvas).
+const MAX_STEP_PIXELS = 12e6;
+function drawArea(ctx, image, area, width, height) {
+  const steps = [];
+  let w = width;
+  let h = height;
+  while (w * 2 < area.width && h * 2 < area.height && w * 2 * h * 2 <= MAX_STEP_PIXELS) {
+    w *= 2;
+    h *= 2;
+    steps.unshift({ w, h });
+  }
+  let src = image;
+  let from = area;
+  for (const step of steps) {
+    const canvas = document.createElement('canvas');
+    canvas.width = step.w;
+    canvas.height = step.h;
+    const stepCtx = canvas.getContext('2d');
+    stepCtx.imageSmoothingQuality = 'high';
+    stepCtx.drawImage(src, from.x, from.y, from.width, from.height, 0, 0, step.w, step.h);
+    src = canvas;
+    from = { x: 0, y: 0, width: step.w, height: step.h };
+  }
+  ctx.drawImage(src, from.x, from.y, from.width, from.height, 0, 0, width, height);
+}
+
+// Suavizado 3×3: quita el grano de la foto antes del umbral (igual en todos los navegadores)
+function smooth3(gray, width, height) {
+  const out = new Float32Array(gray.length);
+  for (let y = 0; y < height; y++) {
+    const y0 = Math.max(0, y - 1); const y1 = Math.min(height - 1, y + 1);
+    for (let x = 0; x < width; x++) {
+      const x0 = Math.max(0, x - 1); const x1 = Math.min(width - 1, x + 1);
+      let sum = 0;
+      for (let yy = y0; yy <= y1; yy++) for (let xx = x0; xx <= x1; xx++) sum += gray[yy * width + xx];
+      out[y * width + x] = sum / ((y1 - y0 + 1) * (x1 - x0 + 1));
+    }
+  }
+  return out;
+}
+
 // Dibuja el área a la escala dada y la pasa a blanco y negro (1 = tinta)
 function binarizeAt(image, area, scale, windowHalf) {
   const width = Math.max(1, Math.round(area.width * scale));
@@ -136,12 +232,13 @@ function binarizeAt(image, area, scale, windowHalf) {
   canvas.height = height;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(image, area.x, area.y, area.width, area.height, 0, 0, width, height);
+  drawArea(ctx, image, area, width, height);
   const px = ctx.getImageData(0, 0, width, height).data;
-  const gray = new Float32Array(width * height);
+  let gray = new Float32Array(width * height);
   for (let i = 0; i < gray.length; i++) {
     gray[i] = 0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2];
   }
+  gray = smooth3(gray, width, height);
   const black = adaptiveThreshold(gray, width, height, windowHalf ?? Math.round(Math.min(width, height) / 16));
   // Texto claro sobre fondo oscuro: invertir
   let blackCount = 0;
@@ -338,9 +435,22 @@ function cropCell(source, grid, index, digitHeight) {
     }
   }
 
-  const keep = new Set(group.map(g => g.label));
-  const out = document.createElement('canvas');
   const pad = Math.round(dh);
+  const canvas = renderGlyphs(labels, W, group, box, pad);
+  // Cifras que se ven: una mancha por cifra (si una mancha es ancha, pueden ser dos cifras pegadas)
+  const wideBlob = group.some(g => g.w > g.h * 1.1);
+  const expectedDigits = !wideBlob && group.length <= 2 ? group.length : null;
+  // Con dos cifras, también cada una por separado (para releerlas si la lectura pierde una)
+  const digits = expectedDigits === 2
+    ? [...group].sort((a, b) => a.x0 - b.x0).map(g => renderGlyphs(labels, W, [g], g, pad))
+    : null;
+  return { canvas, expectedDigits, digits };
+}
+
+// Copia en negro sobre blanco solo las manchas indicadas, dentro de la caja y con un margen
+function renderGlyphs(labels, W, glyphs, box, pad) {
+  const keep = new Set(glyphs.map(g => g.label));
+  const out = document.createElement('canvas');
   out.width = box.x1 - box.x0 + 1 + pad * 2;
   out.height = box.y1 - box.y0 + 1 + pad * 2;
   const ctx = out.getContext('2d');
@@ -354,10 +464,7 @@ function cropCell(source, grid, index, digitHeight) {
     }
   }
   ctx.putImageData(data, 0, 0);
-  // Cifras que se ven: una mancha por cifra (si una mancha es ancha, pueden ser dos cifras pegadas)
-  const wideBlob = group.some(g => g.w > g.h * 1.1);
-  const expectedDigits = !wideBlob && group.length <= 2 ? group.length : null;
-  return { canvas: out, expectedDigits };
+  return out;
 }
 
 function scaleCanvas(source, scale) {
