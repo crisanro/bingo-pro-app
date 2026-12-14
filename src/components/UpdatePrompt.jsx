@@ -6,7 +6,7 @@ import { X } from 'lucide-react';
 const UPDATE_CHECK_MS = 60 * 60 * 1000;
 
 // Registra el service worker y avisa cuando la app queda lista sin conexión
-// o cuando hay una versión nueva. El estado del juego vive en localStorage,
+// o cuando hay una versión nueva. El estado del juego vive en IndexedDB (o localStorage),
 // así que actualizar (recargar) no pierde tablas ni números cantados.
 export default function UpdatePrompt() {
   const {
